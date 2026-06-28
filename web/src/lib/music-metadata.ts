@@ -106,6 +106,11 @@ export class MusicMetadataEnricher {
         );
 
         if (!response.ok) {
+          const body = await response.text();
+          if (response.status === 403 && body.includes("premium")) {
+            console.warn("Spotify search unavailable: app owner needs Spotify Premium");
+            return null;
+          }
           console.log(`Search failed for "${searchQuery}": ${response.status}`);
           continue;
         }
@@ -493,6 +498,10 @@ export class LastFmMetadataEnricher {
       );
 
       if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        if (response.status === 403 && data?.error === 10) {
+          console.warn("Last.fm API key is invalid — set LASTFM_API_KEY in .env.local");
+        }
         throw new Error(`Last.fm API error: ${response.status}`);
       }
 
@@ -529,19 +538,26 @@ export class LastFmMetadataEnricher {
 }
 
 // Fallback: MusicBrainz API (completely free, no rate limits)
+const MUSICBRAINZ_USER_AGENT = "LaCassette/1.0 (local music library)";
+
 export class MusicBrainzMetadataEnricher {
+  private headers() {
+    return { "User-Agent": MUSICBRAINZ_USER_AGENT };
+  }
+
   /**
    * Search for recording on MusicBrainz
    */
   async searchRecording(title: string, artist?: string): Promise<any> {
     try {
-      let query = `query="${encodeURIComponent(title)}"`;
-      if (artist && artist !== 'Unknown Artist') {
-        query += ` AND artist:"${encodeURIComponent(artist)}"`;
+      let query = `recording:"${title}"`;
+      if (artist && artist !== "Unknown Artist") {
+        query += ` AND artist:"${artist}"`;
       }
 
       const response = await fetch(
-        `https://musicbrainz.org/ws/2/recording/?query=${query}&fmt=json`
+        `https://musicbrainz.org/ws/2/recording?query=${encodeURIComponent(query)}&fmt=json`,
+        { headers: this.headers() }
       );
 
       if (!response.ok) {
@@ -563,7 +579,8 @@ export class MusicBrainzMetadataEnricher {
   async getRecording(recordingId: string): Promise<any> {
     try {
       const response = await fetch(
-        `https://musicbrainz.org/ws/2/recording/${recordingId}?inc=artists+releases+genres&fmt=json`
+        `https://musicbrainz.org/ws/2/recording/${recordingId}?inc=artists+releases+genres&fmt=json`,
+        { headers: this.headers() }
       );
 
       if (!response.ok) {

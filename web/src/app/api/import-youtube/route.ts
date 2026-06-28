@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { YouTubeDownloader } from "@/lib/youtube-downloader";
 import { MusicMetadataEnricher, LastFmMetadataEnricher, MusicBrainzMetadataEnricher } from "@/lib/music-metadata";
+import { insertSong } from "@/lib/local/songs";
+import { COVERS_DIR, MUSIC_DIR } from "@/lib/local/paths";
+import { fetchYtDlpMetadata, hasYtDlpCoreMetadata, type YtDlpMetadata } from "@/lib/ytdlp-metadata";
 import { randomUUID } from "crypto";
 import { spawn } from "child_process";
 import { join } from "path";
@@ -19,18 +21,13 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Missing or invalid URL" }, { status: 400 });
     }
 
-    const supabase = await createSupabaseServerClient();
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-
-    if (!user) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
-
     let filePath: string;
     let title: string;
     let method: string;
+    let ytdlpMetadata: YtDlpMetadata | null = null;
+
+    // Fetch rich metadata from yt-dlp before download
+    ytdlpMetadata = await fetchYtDlpMetadata(url);
 
     // Try yt-dlp first (more reliable)
     try {
@@ -56,87 +53,94 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // Extract basic metadata from title
-    const basicMetadata = extractBasicMetadata(title);
+    const ytdlpHasCore = hasYtDlpCoreMetadata(ytdlpMetadata);
+
+    const basicMetadata = ytdlpMetadata
+      ? {
+          title: ytdlpMetadata.title,
+          artist: ytdlpMetadata.artist,
+          album: ytdlpMetadata.album,
+        }
+      : extractBasicMetadata(title);
     console.log(`Basic metadata extracted:`, {
       title: basicMetadata.title,
       artist: basicMetadata.artist,
-      album: basicMetadata.album
+      album: basicMetadata.album,
+      source: ytdlpMetadata ? "yt-dlp" : "title-parse",
     });
 
-    // Enrich metadata using external APIs
+    // External APIs only when yt-dlp did not provide core metadata
     let enrichedMetadata = null;
-    try {
-      console.log(`Attempting metadata enrichment with:`, {
-        title: basicMetadata.title,
-        artist: basicMetadata.artist,
-        album: basicMetadata.album
-      });
-      
-      enrichedMetadata = await enrichMetadataWithAPIs(
-        basicMetadata.title,
-        basicMetadata.artist,
-        basicMetadata.album
-      );
-      
-      if (enrichedMetadata) {
-        // Validate that the enriched metadata makes sense
-        const titleSimilarity = enrichedMetadata.title.toLowerCase().includes(basicMetadata.title.toLowerCase()) ||
-                                basicMetadata.title.toLowerCase().includes(enrichedMetadata.title.toLowerCase());
-        
-        // Also check if the artist matches
-        const artistSimilarity = enrichedMetadata.artist.toLowerCase().includes(basicMetadata.artist.toLowerCase()) ||
-                                 basicMetadata.artist.toLowerCase().includes(enrichedMetadata.artist.toLowerCase());
-        
-        if (titleSimilarity && artistSimilarity) {
-        } else {
-          console.log("Enriched metadata validation failed - title or artist mismatch, using basic metadata");
-          console.log(`  Expected: "${basicMetadata.title}" by "${basicMetadata.artist}"`);
-          console.log(`  Got: "${enrichedMetadata.title}" by "${enrichedMetadata.artist}"`);
-          
-          // Create a hybrid metadata object that preserves the original title/artist/album
-          // but includes the enriched additional information
-          enrichedMetadata = {
-            title: basicMetadata.title,
-            artist: basicMetadata.artist,
-            album: basicMetadata.album,
-            releaseDate: enrichedMetadata.releaseDate || "",
-            duration: enrichedMetadata.duration || 0,
-            genres: enrichedMetadata.genres || [],
-            popularity: enrichedMetadata.popularity || 0,
-            spotifyId: enrichedMetadata.spotifyId,
-            albumCover: enrichedMetadata.albumCover,
-            artistId: enrichedMetadata.artistId,
-            albumId: enrichedMetadata.albumId
-          };
-        }
-      } else {
-        console.log("No enriched metadata found, using basic metadata");
+    if (!ytdlpHasCore) {
+      try {
+        console.log(`Attempting metadata enrichment with:`, {
+          title: basicMetadata.title,
+          artist: basicMetadata.artist,
+          album: basicMetadata.album,
+        });
+
+        enrichedMetadata = await enrichMetadataWithAPIs(
+          basicMetadata.title,
+          basicMetadata.artist,
+          basicMetadata.album
+        );
+      } catch (error) {
+        console.warn("Metadata enrichment failed, using basic metadata:", error);
       }
-    } catch (error) {
-      console.warn("Metadata enrichment failed, using basic metadata:", error);
+    } else {
+      console.log("Using yt-dlp metadata, skipping external API enrichment");
     }
 
-    // Use enriched metadata if available, otherwise fall back to basic
-    const finalMetadata = enrichedMetadata || basicMetadata;
+    const finalMetadata = ytdlpMetadata
+      ? {
+          title: ytdlpMetadata.title,
+          artist: ytdlpMetadata.artist,
+          album: ytdlpMetadata.album,
+        }
+      : {
+          title:
+            basicMetadata.title && basicMetadata.title !== "Unknown Title"
+              ? basicMetadata.title
+              : enrichedMetadata?.title ?? basicMetadata.title,
+          artist:
+            basicMetadata.artist !== "Unknown Artist"
+              ? basicMetadata.artist
+              : enrichedMetadata?.artist ?? basicMetadata.artist,
+          album:
+            basicMetadata.album !== "Unknown Album"
+              ? basicMetadata.album
+              : enrichedMetadata?.album ?? basicMetadata.album,
+        };
+
+    console.log("Final metadata:", finalMetadata);
 
     // Try to get album cover and artist image
-    let albumCoverUrl: string | null = null;
-    let artistImageUrl: string | null = null;
+    let albumCoverPath: string | null = null;
+    let artistImagePath: string | null = null;
     
     try {
-      // Get album cover
-      albumCoverUrl = await getAlbumCover(
-        finalMetadata.album,
-        finalMetadata.artist,
-        user.id
-      );
-      
-      // Get artist image
-      artistImageUrl = await getArtistImage(
-        finalMetadata.artist,
-        user.id
-      );
+      if (ytdlpHasCore && ytdlpMetadata?.thumbnail) {
+        albumCoverPath = await downloadAndStoreImage(
+          ytdlpMetadata.thumbnail,
+          "album",
+          `${finalMetadata.artist}_${finalMetadata.album}`.replace(/[^a-z0-9-_ ]/gi, "_")
+        );
+      } else {
+        albumCoverPath = await getAlbumCover(
+          finalMetadata.album,
+          finalMetadata.artist
+        );
+
+        artistImagePath = await getArtistImage(finalMetadata.artist);
+
+        if (!albumCoverPath && ytdlpMetadata?.thumbnail) {
+          albumCoverPath = await downloadAndStoreImage(
+            ytdlpMetadata.thumbnail,
+            "album",
+            `${finalMetadata.artist}_${finalMetadata.album}`.replace(/[^a-z0-9-_ ]/gi, "_")
+          );
+        }
+      }
       
     } catch (error) {
       console.warn("Failed to fetch images (this is normal, continuing with import):", error);
@@ -147,54 +151,29 @@ export async function POST(req: NextRequest) {
     const id = randomUUID();
     const fileName = `${finalMetadata.artist.replace(/[^a-z0-9-_ ]/gi, "_")}_${finalMetadata.album.replace(/[^a-z0-9-_ ]/gi, "_")}_${finalMetadata.title.replace(/[^a-z0-9-_ ]/gi, "_")}_${id}.mp3`;
 
-    // Read the MP3 file
     const fileBuffer = await readFile(filePath);
+    await writeFile(join(MUSIC_DIR, fileName), fileBuffer);
 
-    // Upload to Supabase Storage
-    const { error: uploadError } = await supabase.storage
-      .from("audio")
-      .upload(`${user.id}/${fileName}`, fileBuffer, {
-        contentType: "audio/mpeg",
-        upsert: true,
-        cacheControl: '3600',
-      });
-
-    if (uploadError) {
-      console.error("Supabase upload error:", uploadError);
-      return NextResponse.json({ error: `Upload failed: ${uploadError.message}` }, { status: 500 });
-    }
-
-    // Store metadata in database
     try {
-      const { error: metadataError } = await supabase
-        .from('song_metadata')
-        .insert({
-          user_id: user.id,
-          file_name: fileName,
-          title: finalMetadata.title,
-          artist: finalMetadata.artist,
-          album: finalMetadata.album,
-          release_date: enrichedMetadata?.releaseDate ? new Date(enrichedMetadata.releaseDate) : null,
-          duration: enrichedMetadata?.duration || null,
-          genres: enrichedMetadata?.genres || null,
-          popularity: enrichedMetadata?.popularity || null,
-          spotify_id: enrichedMetadata?.spotifyId || null,
-          album_cover_url: albumCoverUrl,
-          artist_image_url: artistImageUrl,
-          artist_id: enrichedMetadata?.artistId || null,
-          album_id: enrichedMetadata?.albumId || null,
-          youtube_url: url
-        });
-
-      if (metadataError) {
-        console.warn("Failed to store metadata in database:", metadataError);
-        // Don't fail the import if metadata storage fails
-      } else {
-        console.log("Metadata stored in database successfully");
-      }
+      insertSong({
+        file_name: fileName,
+        title: finalMetadata.title,
+        artist: finalMetadata.artist,
+        album: finalMetadata.album,
+        release_date: ytdlpMetadata?.releaseYear ?? enrichedMetadata?.releaseDate ?? null,
+        duration: ytdlpMetadata?.duration ?? enrichedMetadata?.duration ?? null,
+        genres: ytdlpHasCore ? null : enrichedMetadata?.genres ?? null,
+        popularity: enrichedMetadata?.popularity || null,
+        spotify_id: enrichedMetadata?.spotifyId || null,
+        album_cover_path: albumCoverPath,
+        artist_image_path: artistImagePath,
+        artist_id: enrichedMetadata?.artistId || null,
+        album_id: enrichedMetadata?.albumId || null,
+        youtube_url: url,
+      });
+      console.log("Metadata stored in database successfully");
     } catch (error) {
       console.warn("Error storing metadata in database:", error);
-      // Don't fail the import if metadata storage fails
     }
 
     // Clean up the temporary MP3 file
@@ -214,8 +193,8 @@ export async function POST(req: NextRequest) {
       artist: finalMetadata.artist,
       album: finalMetadata.album,
       images: {
-        albumCover: albumCoverUrl,
-        artistImage: artistImageUrl
+        albumCover: albumCoverPath,
+        artistImage: artistImagePath
       },
       metadata: enrichedMetadata ? {
         releaseDate: enrichedMetadata.releaseDate,
@@ -413,8 +392,7 @@ async function enrichMetadataWithAPIs(
  * Download and store image from URL
  */
 async function downloadAndStoreImage(
-  imageUrl: string, 
-  userId: string, 
+  imageUrl: string,
   type: 'album' | 'artist' | 'song',
   identifier: string
 ): Promise<string | null> {
@@ -439,25 +417,8 @@ async function downloadAndStoreImage(
     const imageId = randomUUID();
     const imageFileName = `${type}_${identifier}_${imageId}.${extension}`;
     
-    // Store the image path instead of a signed URL (since signed URLs expire)
-    // We'll create a separate endpoint to generate fresh signed URLs when needed
-    const imagePath = `${userId}/images/${imageFileName}`;
-    
-    // Upload to Supabase Storage
-    const supabase = await createSupabaseServerClient();
-    const { error: uploadError } = await supabase.storage
-      .from("audio")
-      .upload(imagePath, buffer, {
-        contentType: contentType,
-        upsert: true,
-        cacheControl: '3600',
-      });
-    
-    if (uploadError) {
-      console.error(`Failed to upload ${type} image:`, uploadError);
-      return null;
-    }
-    
+    const imagePath = `covers/${imageFileName}`;
+    await writeFile(join(COVERS_DIR, imageFileName), buffer);
     console.log(`Successfully stored ${type} image at path: ${imagePath}`);
     return imagePath;
     
@@ -472,8 +433,7 @@ async function downloadAndStoreImage(
  */
 async function getAlbumCover(
   albumName: string,
-  artistName: string,
-  userId: string
+  artistName: string
 ): Promise<string | null> {
   try {
     // Try Spotify first - search for artist directly, not through track metadata
@@ -512,7 +472,6 @@ async function getAlbumCover(
           if (trackWithAlbum?.album?.images?.[0]?.url) {
             const storedUrl = await downloadAndStoreImage(
               trackWithAlbum.album.images[0].url,
-              userId,
               'album',
               `${artistName}_${albumName}`.replace(/[^a-z0-9-_ ]/gi, "_")
             );
@@ -529,7 +488,6 @@ async function getAlbumCover(
     if (trackInfo?.album?.image?.[2]?.['#text']) {
       const storedUrl = await downloadAndStoreImage(
         trackInfo.album.image[2]['#text'],
-        userId,
         'album',
         `${artistName}_${albumName}`.replace(/[^a-z0-9-_ ]/gi, "_")
       );
@@ -559,10 +517,7 @@ async function getAlbumCover(
 /**
  * Try to get artist image from multiple sources
  */
-async function getArtistImage(
-  artistName: string,
-  userId: string
-): Promise<string | null> {
+async function getArtistImage(artistName: string): Promise<string | null> {
   try {
     // Try Spotify first - search for artist directly
     const spotifyEnricher = new MusicMetadataEnricher();
@@ -581,7 +536,6 @@ async function getArtistImage(
       if (artistData.artists?.items?.[0]?.images?.[0]?.url) {
         const storedUrl = await downloadAndStoreImage(
           artistData.artists.items[0].images[0].url,
-          userId,
           'artist',
           artistName.replace(/[^a-z0-9-_ ]/gi, "_")
         );
@@ -596,7 +550,6 @@ async function getArtistImage(
     if (trackInfo?.artist?.image?.[2]?.['#text']) {
       const storedUrl = await downloadAndStoreImage(
         trackInfo.artist.image[2]['#text'],
-        userId,
         'artist',
         artistName.replace(/[^a-z0-9-_ ]/gi, "_")
       );

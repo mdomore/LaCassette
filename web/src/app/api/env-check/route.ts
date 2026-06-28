@@ -1,34 +1,31 @@
 import { NextResponse } from "next/server";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { existsSync } from "fs";
+import { DATA_DIR, MUSIC_DIR, COVERS_DIR, DB_PATH } from "@/lib/local/paths";
+import { listSongs } from "@/lib/local/songs";
 
 export async function GET() {
   try {
-    const supabase = await createSupabaseServerClient();
-    
-    // Test Supabase connection
-    const { data: { user }, error: authError } = await supabase.auth.getUser();
-    
-    // Test storage bucket access
-    const { data: buckets, error: storageError } = await supabase.storage.listBuckets();
-    
+    const songs = listSongs();
     return NextResponse.json({
       timestamp: new Date().toISOString(),
-      environment: {
-        hasSupabaseUrl: !!process.env.NEXT_PUBLIC_SUPABASE_URL,
-        hasSupabaseKey: !!process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
-        hasServiceKey: !!process.env.SUPABASE_SERVICE_ROLE_KEY,
-        supabaseUrl: process.env.NEXT_PUBLIC_SUPABASE_URL || "Not set",
+      storage: "local",
+      paths: {
+        dataDir: DATA_DIR,
+        musicDir: MUSIC_DIR,
+        coversDir: COVERS_DIR,
+        dbPath: DB_PATH,
       },
-      supabase: {
-        auth: {
-          user: user ? "Authenticated" : "Not authenticated",
-          error: authError?.message || null,
-        },
-        storage: {
-          buckets: buckets?.map(b => b.name) || [],
-          error: storageError?.message || null,
-        }
-      }
+      status: {
+        dataDirExists: existsSync(DATA_DIR),
+        musicDirExists: existsSync(MUSIC_DIR),
+        coversDirExists: existsSync(COVERS_DIR),
+        dbExists: existsSync(DB_PATH),
+        songCount: songs.length,
+      },
+      optionalApis: {
+        spotify: !!(process.env.SPOTIFY_CLIENT_ID && process.env.SPOTIFY_CLIENT_SECRET),
+        lastfm: !!process.env.LASTFM_API_KEY,
+      },
     });
   } catch (error) {
     return NextResponse.json({
@@ -36,4 +33,4 @@ export async function GET() {
       timestamp: new Date().toISOString(),
     }, { status: 500 });
   }
-} 
+}

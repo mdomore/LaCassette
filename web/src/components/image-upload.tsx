@@ -113,7 +113,7 @@ export function ImageUpload({ type, identifier, onImageUploaded }: ImageUploadPr
 
         <div className="text-xs text-slate-500 dark:text-slate-400">
           <p>Supported formats: JPG, PNG, WebP</p>
-          <p>Image will be stored in your Supabase storage</p>
+          <p>Image will be stored in your local covers folder</p>
         </div>
       </CardContent>
     </Card>

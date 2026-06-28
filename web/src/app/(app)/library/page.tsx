@@ -1,7 +1,6 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
-import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import Link from "next/link";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -69,12 +68,13 @@ interface Playlist {
 type LibraryView = 'home' | 'artists' | 'albums' | 'playlists' | 'songs';
 
 export default function LibraryPage() {
-  const [user, setUser] = useState<any>(null);
   const [audioFiles, setAudioFiles] = useState<AudioFile[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [nowPlaying, setNowPlaying] = useState<NowPlaying | null>(null);
   const [volume, setVolume] = useState(0.7);
   const [shuffle, setShuffle] = useState(false);
+  const shuffleRef = useRef(shuffle);
+  shuffleRef.current = shuffle;
   const [repeat, setRepeat] = useState(false);
   const [currentView, setCurrentView] = useState<LibraryView>('home');
   const [searchQuery, setSearchQuery] = useState('');
@@ -101,33 +101,17 @@ export default function LibraryPage() {
     album: ""
   });
 
-  // Utility function to get signed URL for images
-  const getImageUrl = async (imagePath: string): Promise<string | null> => {
-    try {
-      const response = await fetch(`/api/audio-url?path=${encodeURIComponent(imagePath)}&type=image`);
-      if (response.ok) {
-        const data = await response.json();
-        return data.signedUrl;
-      }
-    } catch (error) {
-      console.error('Failed to get image URL:', error);
-    }
-    return null;
+  const toMediaUrl = (path: string): string => {
+    if (path.startsWith("http") || path.startsWith("/api/")) return path;
+    return `/api/media?file=${encodeURIComponent(path)}`;
   };
 
   useEffect(() => {
-    const checkAuth = async () => {
-      const supabase = createSupabaseBrowserClient();
-      const { data: { user } } = await supabase.auth.getUser();
-      if (!user) {
-        window.location.href = "/login";
-        return;
-      }
-      setUser(user);
-      await loadAudioFiles(user.id);
+    const init = async () => {
+      await loadAudioFiles();
       setIsLoading(false);
     };
-    checkAuth();
+    init();
   }, []);
 
   // Keyboard shortcuts
@@ -181,189 +165,19 @@ export default function LibraryPage() {
     }
   }, [nowPlaying]);
 
-  const loadAudioFiles = async (userId: string) => {
-    const supabase = createSupabaseBrowserClient();
-    
-    // First, load metadata from the database
-    const { data: metadataRows, error: metadataError } = await supabase
-      .from('song_metadata')
-      .select('*')
-      .eq('user_id', userId)
-      .order('created_at', { ascending: false });
-
-    if (metadataError) {
-      console.error("Error loading metadata:", metadataError);
-      return;
-    }
-
-    // Then, load files from storage
-    const { data: storageFiles, error: storageError } = await supabase.storage.from("audio").list(userId, {
-      limit: 100,
-      sortBy: { column: "created_at", order: "desc" },
-    });
-
-    if (storageError) {
-      console.error("Error loading storage files:", storageError);
-      return;
-    }
-
-    // Filter out non-audio files and the images folder
-    const audioFiles = storageFiles?.filter(file => {
-      // Only include MP3 files, exclude images folder and other file types
-      const isAudio = file.name.endsWith('.mp3') && !file.name.includes('/images/');
-      return isAudio;
-    }).map(file => {
-      // Find corresponding metadata from database
-      const metadata = metadataRows?.find(row => row.file_name === file.name);
-      
-      if (metadata) {
-        return {
-          ...file,
-          id: file.id || file.name,
-          metadata: {
-            title: metadata.title || "Unknown Title",
-            artist: metadata.artist || "Unknown Artist",
-            album: metadata.album || "Unknown Album",
-            duration: metadata.duration || 0,
-            releaseDate: metadata.release_date,
-            genres: metadata.genres || [],
-            popularity: metadata.popularity || 0,
-            spotifyId: metadata.spotify_id,
-            albumCover: metadata.album_cover_url,
-            artistId: metadata.artist_id,
-            albumId: metadata.album_id,
-            youtubeUrl: metadata.youtube_url
-          },
-          images: {
-            albumCover: metadata.album_cover_url,
-            artistImage: metadata.artist_image_url
-          }
-        };
-      } else {
-        // Fallback to filename parsing if no metadata found
-        const title = file.name.replace(/\.mp3$/, "");
-        
-        // Parse the filename format
-        const parts = title.split("_");
-        let artist = "Unknown Artist";
-        let album = "Unknown Album";
-        let songTitle = title;
-        
-        if (parts.length >= 4) {
-          artist = parts[0];
-          album = parts[1];
-          songTitle = parts.slice(2, -1).join(" ");
-        } else if (parts.length === 3) {
-          artist = parts[0];
-          songTitle = parts[1];
-        } else if (parts.length === 2) {
-          songTitle = parts[0];
-        }
-        
-        return {
-          ...file,
-          id: file.id || file.name,
-          metadata: {
-            title: songTitle,
-            artist: artist,
-            album: album,
-            duration: 0
-          },
-          images: {} // Initialize empty images object
-        };
+  const loadAudioFiles = async () => {
+    try {
+      const response = await fetch("/api/songs");
+      if (!response.ok) {
+        console.error("Error loading songs:", await response.text());
+        return;
       }
-    }) || [];
-
-    // Now load any additional images that might not be in the metadata
-    const songsWithImages = await Promise.all(audioFiles.map(async (file) => {
-      // Always try to find fresh images for each song, regardless of what's in metadata
-      const updatedImages: { albumCover?: string; artistImage?: string } = {};
-      
-      try {
-        // Look for images in the images folder
-        const { data: imageFiles, error: imageError } = await supabase.storage
-          .from("audio")
-          .list(`${userId}/images`, {
-            limit: 100,
-          });
-
-        if (imageError) {
-          console.warn(`Error loading images for ${file.name}:`, imageError);
-          return file;
-        }
-
-                if (imageFiles && imageFiles.length > 0) {
-          const artist = file.metadata?.artist || "Unknown Artist";
-          const album = file.metadata?.album || "Unknown Album";
-          
-          // Find artist image
-          let artistImage: any = null;
-          const artistVariations = [
-            artist,
-            artist.replace(/\s+/g, '_'),
-            artist.replace(/\s+/g, '%20'),
-            artist.replace(/[^a-z0-9-_ ]/gi, "_"),
-            artist.toLowerCase().replace(/\s+/g, '_')
-          ];
-          
-          for (const variation of artistVariations) {
-            artistImage = imageFiles.find(img => 
-              img.name.toLowerCase().startsWith(`artist_${variation.toLowerCase()}`)
-            );
-            if (artistImage) break;
-          }
-          
-          // Find album cover
-          let albumCover: any = null;
-          const albumVariations = [
-            `${artist}_${album}`,
-            `${artist.replace(/\s+/g, '_')}_${album.replace(/\s+/g, '_')}`,
-            `${artist.replace(/\s+/g, '%20')}_${album.replace(/\s+/g, '%20')}`,
-            `${artist.replace(/[^a-z0-9-_ ]/gi, "_")}_${album.replace(/[^a-z0-9-_ ]/gi, "_")}`,
-            `${artist.toLowerCase().replace(/\s+/g, '_')}_${album.toLowerCase().replace(/\s+/g, '_')}`
-          ];
-          
-          for (const variation of albumVariations) {
-            albumCover = imageFiles.find(img => 
-              img.name.toLowerCase().startsWith(`album_${variation.toLowerCase()}`)
-            );
-            if (albumCover) break;
-          }
-
-          if (artistImage || albumCover) {
-            if (artistImage) {
-              const imagePath = `${userId}/images/${artistImage.name}`;
-              const signedUrl = await getImageUrl(imagePath);
-              if (signedUrl) {
-                updatedImages.artistImage = signedUrl;
-              }
-            }
-            
-            if (albumCover) {
-              const imagePath = `${userId}/images/${albumCover.name}`;
-              const signedUrl = await getImageUrl(imagePath);
-              if (signedUrl) {
-                updatedImages.albumCover = signedUrl;
-              }
-            }
-          }
-        }
-      } catch (error) {
-        console.warn(`Failed to load images for ${file.name}:`, error);
-      }
-      
-      // Merge with any existing images (but prefer fresh ones)
-      const finalImages = {
-        ...file.images,
-        ...updatedImages
-      };
-      
-      console.log(`Final images for ${file.name}:`, finalImages);
-      return { ...file, images: finalImages };
-    }));
-
-    setAudioFiles(songsWithImages);
-    organizeLibrary(songsWithImages);
+      const { songs } = await response.json();
+      setAudioFiles(songs);
+      organizeLibrary(songs);
+    } catch (error) {
+      console.error("Error loading songs:", error);
+    }
   };
 
   const organizeLibrary = (files: AudioFile[]) => {
@@ -430,6 +244,22 @@ export default function LibraryPage() {
     setPlaylists(defaultPlaylists);
   };
 
+  const getRandomSong = (excludeId?: string): AudioFile | null => {
+    if (audioFiles.length === 0) return null;
+    const pool = excludeId
+      ? audioFiles.filter((f) => f.id !== excludeId)
+      : audioFiles;
+    if (pool.length === 0) return audioFiles[0];
+    return pool[Math.floor(Math.random() * pool.length)];
+  };
+
+  const playRandomMix = () => {
+    if (audioFiles.length === 0) return;
+    setShuffle(true);
+    const song = getRandomSong();
+    if (song) playAudio(song);
+  };
+
   const playAudio = async (file: AudioFile) => {
     try {
       // Stop current audio if playing
@@ -438,19 +268,8 @@ export default function LibraryPage() {
         nowPlaying.audio.src = "";
       }
 
-      // Get signed URL
-      const supabase = createSupabaseBrowserClient();
-      const { data, error } = await supabase.storage
-        .from("audio")
-        .createSignedUrl(`${user.id}/${file.name}`, 60 * 5);
-
-      if (error || !data?.signedUrl) {
-        console.error("Error getting signed URL:", error);
-        return;
-      }
-
-      // Create new audio element
-      const audio = new Audio(data.signedUrl);
+      const audioUrl = `/api/media?file=${encodeURIComponent(`music/${file.name}`)}`;
+      const audio = new Audio(audioUrl);
       audio.volume = volume;
 
       // Set up event listeners
@@ -480,12 +299,11 @@ export default function LibraryPage() {
         if (repeat) {
           audio.currentTime = 0;
           audio.play();
-        } else if (shuffle) {
-          const randomIndex = Math.floor(Math.random() * audioFiles.length);
-          playAudio(audioFiles[randomIndex]);
+        } else if (shuffleRef.current) {
+          const next = getRandomSong(file.id);
+          if (next) playAudio(next);
         } else {
-          // Play next song
-          const currentIndex = audioFiles.findIndex(f => f.id === file.id);
+          const currentIndex = audioFiles.findIndex((f) => f.id === file.id);
           const nextIndex = (currentIndex + 1) % audioFiles.length;
           playAudio(audioFiles[nextIndex]);
         }
@@ -538,15 +356,27 @@ export default function LibraryPage() {
   };
 
   const playNext = () => {
-    if (!nowPlaying || audioFiles.length === 0) return;
-    const currentIndex = audioFiles.findIndex(f => f.id === nowPlaying.file.id);
+    if (audioFiles.length === 0) return;
+    if (shuffle) {
+      const next = getRandomSong(nowPlaying?.file.id);
+      if (next) playAudio(next);
+      return;
+    }
+    if (!nowPlaying) return;
+    const currentIndex = audioFiles.findIndex((f) => f.id === nowPlaying.file.id);
     const nextIndex = (currentIndex + 1) % audioFiles.length;
     playAudio(audioFiles[nextIndex]);
   };
 
   const playPrevious = () => {
-    if (!nowPlaying || audioFiles.length === 0) return;
-    const currentIndex = audioFiles.findIndex(f => f.id === nowPlaying.file.id);
+    if (audioFiles.length === 0) return;
+    if (shuffle) {
+      const prev = getRandomSong(nowPlaying?.file.id);
+      if (prev) playAudio(prev);
+      return;
+    }
+    if (!nowPlaying) return;
+    const currentIndex = audioFiles.findIndex((f) => f.id === nowPlaying.file.id);
     const prevIndex = currentIndex === 0 ? audioFiles.length - 1 : currentIndex - 1;
     playAudio(audioFiles[prevIndex]);
   };
@@ -570,15 +400,9 @@ export default function LibraryPage() {
     }
 
     try {
-      const supabase = createSupabaseBrowserClient();
-      
-      // Delete from Supabase Storage
-      const { error } = await supabase.storage
-        .from("audio")
-        .remove([`${user.id}/${file.name}`]);
-
-      if (error) {
-        console.error("Error deleting file:", error);
+      const response = await fetch(`/api/songs/${file.id}`, { method: "DELETE" });
+      if (!response.ok) {
+        console.error("Error deleting file:", await response.text());
         alert("Failed to delete song. Please try again.");
         return;
       }
@@ -659,21 +483,14 @@ export default function LibraryPage() {
     if (!editingFile) return;
 
     try {
-      const supabase = createSupabaseBrowserClient();
-      
-      // Update metadata in database
-      const { error } = await supabase
-        .from('song_metadata')
-        .update({
-          title: editForm.title,
-          artist: editForm.artist,
-          album: editForm.album,
-          updated_at: new Date().toISOString()
-        })
-        .eq('file_name', editingFile.name);
+      const response = await fetch(`/api/songs/${editingFile.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(editForm),
+      });
 
-      if (error) {
-        console.error("Error updating metadata:", error);
+      if (!response.ok) {
+        console.error("Error updating metadata:", await response.text());
         alert("Failed to update metadata. Please try again.");
         return;
       }
@@ -800,6 +617,17 @@ export default function LibraryPage() {
 
   const renderHomeView = () => (
     <div className="space-y-8">
+      {audioFiles.length > 0 && (
+        <Button
+          onClick={playRandomMix}
+          size="lg"
+          className="bg-gradient-to-r from-blue-600 to-purple-600 hover:from-blue-700 hover:to-purple-700"
+        >
+          <Shuffle className="w-5 h-5 mr-2" />
+          Mix aléatoire
+        </Button>
+      )}
+
       {/* Quick Stats */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
         <Card className="bg-gradient-to-br from-blue-500 to-blue-600 text-white">
@@ -1115,7 +943,7 @@ export default function LibraryPage() {
               <svg className="w-4 h-4 text-red-500" viewBox="0 0 24 24" fill="currentColor">
                 <path d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0 .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12l-6.273 3.568z"/>
               </svg>
-              <span>{filteredFiles.filter(file => file.metadata?.youtubeUrl).length} songs from YouTube</span>
+              <span>{filteredFiles.filter(file => file.metadata?.youtubeUrl).length} songs imported online</span>
             </div>
           )}
         </div>
@@ -1164,10 +992,6 @@ export default function LibraryPage() {
         <div className="text-center">Loading your music library...</div>
       </div>
     );
-  }
-
-  if (!user) {
-    return null;
   }
 
   return (
@@ -1244,9 +1068,20 @@ export default function LibraryPage() {
               </button>
             </nav>
             
-            <div className="mt-8 pt-6 border-t border-slate-200 dark:border-slate-700">
+            <div className="mt-8 pt-6 border-t border-slate-200 dark:border-slate-700 space-y-2">
+              {audioFiles.length > 0 && (
+                <Button
+                  onClick={playRandomMix}
+                  variant="outline"
+                  className="w-full"
+                  size="sm"
+                >
+                  <Shuffle className="w-4 h-4 mr-2" />
+                  Mix aléatoire
+                </Button>
+              )}
               <Button asChild className="w-full" size="sm">
-          <Link href="/import">Import from YouTube</Link>
+          <Link href="/import">Importer</Link>
         </Button>
       </div>
           </div>
@@ -1371,8 +1206,15 @@ export default function LibraryPage() {
                     <div className="w-16 h-16 bg-slate-200 dark:bg-slate-700 rounded-lg flex items-center justify-center mx-auto mb-3">
                       <Music2 className="w-8 h-8 text-slate-400 dark:text-slate-500" />
                     </div>
-                    <p className="text-slate-500 dark:text-slate-400 text-sm">No music playing</p>
-                    <p className="text-slate-400 dark:text-slate-500 text-xs">Select a song to start listening</p>
+                    <p className="text-slate-500 dark:text-slate-400 text-sm">Aucune musique en cours</p>
+                    {audioFiles.length > 0 ? (
+                      <Button onClick={playRandomMix} className="mt-3" size="sm">
+                        <Shuffle className="w-4 h-4 mr-2" />
+                        Lancer un mix aléatoire
+                      </Button>
+                    ) : (
+                      <p className="text-slate-400 dark:text-slate-500 text-xs">Importe des titres pour commencer</p>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1509,14 +1351,7 @@ export default function LibraryPage() {
                   return;
                 }
                 
-                // Convert path to signed URL if needed
-                let finalImageUrl = imageUrl;
-                if (!imageUrl.startsWith('http')) {
-                  const signedUrl = await getImageUrl(imageUrl);
-                  if (signedUrl) {
-                    finalImageUrl = signedUrl;
-                  }
-                }
+                const finalImageUrl = toMediaUrl(imageUrl);
                 
                 // Update all songs by this artist
                 setAudioFiles(prev => prev.map(file => 
@@ -1564,14 +1399,7 @@ export default function LibraryPage() {
                   return;
                 }
                 
-                // Convert path to signed URL if needed
-                let finalImageUrl = imageUrl;
-                if (!imageUrl.startsWith('http')) {
-                  const signedUrl = await getImageUrl(imageUrl);
-                  if (signedUrl) {
-                    finalImageUrl = signedUrl;
-                  }
-                }
+                const finalImageUrl = toMediaUrl(imageUrl);
                 
                 // Update all songs from this album
                 setAudioFiles(prev => prev.map(file => 

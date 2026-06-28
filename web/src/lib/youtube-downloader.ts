@@ -3,6 +3,7 @@ import { randomUUID } from "crypto";
 import { join } from "path";
 import { tmpdir } from "os";
 import { writeFile, unlink, readFile } from "fs/promises";
+import { extractVideoId } from "./youtube-url";
 
 interface VideoInfo {
   title: string;
@@ -29,17 +30,7 @@ export class YouTubeDownloader {
    * Extract video ID from YouTube URL
    */
   private extractVideoId(url: string): string | null {
-    const patterns = [
-      /(?:youtube\.com\/watch\?v=|youtu\.be\/|youtube\.com\/embed\/)([a-zA-Z0-9_-]{11})/,
-      /youtube\.com\/v\/([a-zA-Z0-9_-]{11})/,
-      /youtube\.com\/watch\?.*&v=([a-zA-Z0-9_-]{11})/
-    ];
-
-    for (const pattern of patterns) {
-      const match = url.match(pattern);
-      if (match) return match[1];
-    }
-    return null;
+    return extractVideoId(url);
   }
 
   /**
@@ -303,7 +294,7 @@ export class YouTubeDownloader {
   async downloadToMp3(youtubeUrl: string): Promise<{ filePath: string; title: string }> {
     const videoId = this.extractVideoId(youtubeUrl);
     if (!videoId) {
-      throw new Error("Invalid YouTube URL");
+      throw new Error("Invalid YouTube or YouTube Music URL");
     }
 
     console.log(`Fetching video info for: ${videoId}`);

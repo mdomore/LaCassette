@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { YouTubeDownloader } from "@/lib/youtube-downloader";
+import { extractVideoId } from "@/lib/youtube-url";
 import { spawn } from "child_process";
 
 interface TestResult {
@@ -89,7 +90,7 @@ async function testPersonalSystem(url: string): Promise<TestResult> {
     };
     
     // Test 3: Video info extraction
-    if (html.length > 1000) {
+    if (html.length > 1000 && videoId) {
       const videoInfo = extractVideoInfoFromHtml(html, videoId);
       result.details.videoInfoExtraction = {
         passed: !!videoInfo.title && videoInfo.formats.length > 0,
@@ -237,20 +238,7 @@ async function testYtDlpSystem(url: string): Promise<TestResult> {
   return result;
 }
 
-// Helper functions for Personal System
-function extractVideoId(url: string): string | null {
-  const patterns = [
-    /(?:youtube\.com\/watch\?v=|youtu\.be\/|youtube\.com\/embed\/)([a-zA-Z0-9_-]{11})/,
-    /youtube\.com\/v\/([a-zA-Z0-9_-]{11})/,
-    /youtube\.com\/watch\?.*&v=([a-zA-Z0-9_-]{11})/
-  ];
-
-  for (const pattern of patterns) {
-    const match = url.match(pattern);
-    if (match) return match[1];
-  }
-  return null;
-}
+// Helper functions for Personal System — extractVideoId imported from @/lib/youtube-url
 
 async function fetchYouTubePage(url: string): Promise<string> {
   return new Promise((resolve, reject) => {
